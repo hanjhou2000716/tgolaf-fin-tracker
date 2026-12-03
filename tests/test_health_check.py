@@ -558,10 +558,20 @@ class HealthCheckTests(unittest.TestCase):
                                  [issue] if status == "REJECTED" else [])
 
     def test_healthy_run_clears_saved_incident_state(self):
+        from health_check import HealthObservation
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "state.json")
-            with patch("health_check.fetch_status", return_value=[]), \
-                 patch.dict(os.environ, {"HEALTH_WATCHDOG_STATE_FILE": path}, clear=False):
+            issue = "Growth Dashboard SERVICE_STALE: stale data"
+            key = incident_key(issue)
+            old = (self.now - datetime.timedelta(hours=1)).isoformat()
+            save_incident_state({"schemaVersion": 1, "active": {
+                key: {"firstSeenAt": old, "lastAlertAt": old},
+            }}, path)
+            observations = [HealthObservation([], {("Growth Dashboard", "service"): self.now}), []]
+            local_env = {"HEALTH_WATCHDOG_STATE_FILE": path, "GITHUB_TOKEN": "",
+                         "GITHUB_REPOSITORY": "", "GITHUB_RUN_ID": ""}
+            with patch("health_check.fetch_status", side_effect=observations), \
+                 patch.dict(os.environ, local_env, clear=False):
                 self.assertEqual(__import__("health_check").main(dry_run=False, now=self.now), 0)
             with open(path, encoding="utf-8") as file:
                 state = json.load(file)
