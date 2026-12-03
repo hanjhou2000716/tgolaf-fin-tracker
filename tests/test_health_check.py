@@ -100,7 +100,8 @@ class HealthCheckTests(unittest.TestCase):
             {"TELEGRAM_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"},
             clear=False,
         ), patch("requests.post") as post:
-            post.return_value.raise_for_status.return_value = None
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"ok": True, "result": {"message_id": 123}}
             send_alert(["Growth Dashboard stale for 73.0h (limit 72h)"])
         payload = post.call_args.kwargs["json"]
         button = payload["reply_markup"]["inline_keyboard"][0][0]
@@ -360,7 +361,7 @@ class HealthCheckTests(unittest.TestCase):
         self.assertIn("actual=2026-09-29 expected=2026-09-30", issues[0])
         self.assertIn("reason=SOURCE_LAGGING", issues[0])
         self.assertIn("attempts=3", issues[0])
-        self.assertEqual(incident_key(issues[0]), "Skynet Monitoring|MARKET_DATA_STALE|taiwan")
+        self.assertEqual(incident_key(issues[0]), "Skynet Monitoring|INSTRUMENT_DATA|taiwan|006208")
 
     def test_instrument_and_source_alias_are_reported_once_with_recovery_evidence(self):
         payload = self._skynet_v2()
@@ -409,19 +410,26 @@ class HealthCheckTests(unittest.TestCase):
     def test_dry_run_suppresses_telegram_even_when_issues_exist(self):
         with patch("health_check.fetch_status", return_value=["Skynet SERVICE_STALE"]), \
              patch("health_check.send_alert") as send_alert, \
+             patch("health_check.save_incident_state") as save, \
+             patch("health_check.load_incident_state") as load, \
              patch.dict("os.environ", {"HEALTH_CHECK_DRY_RUN": "true"}, clear=False):
             self.assertEqual(__import__("health_check").main(), 0)
         send_alert.assert_not_called()
+        save.assert_not_called()
+        load.assert_not_called()
 
-    def test_detected_health_incident_is_successful_watchdog_execution(self):
+    def test_detected_health_incident_is_prepared_before_delivery(self):
         issue = "Skynet Monitoring Taiwan SOURCE_UNAVAILABLE: symbol=006208"
         with patch("health_check.fetch_status", return_value=[issue]), \
              patch("health_check.load_incident_state", return_value={"schemaVersion": 1, "active": {}}), \
-             patch("health_check.save_incident_state"), \
-             patch("health_check.send_alert") as send_alert:
+             patch("health_check.save_incident_state") as save, \
+             patch("health_check.send_alert") as send_alert, \
+             tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"HEALTH_WATCHDOG_INTENT_FILE": os.path.join(directory, "intent.json")}):
             result = __import__("health_check").main(dry_run=False, now=self.now)
         self.assertEqual(result, 0)
-        send_alert.assert_called_once_with([issue])
+        send_alert.assert_not_called()
+        self.assertEqual(save.call_args.args[0]["active"][incident_key(issue)]["delivery"], "DELIVERY_UNKNOWN")
 
     def test_incident_key_excludes_changing_stale_age(self):
         first = incident_key("Skynet Monitoring SERVICE_STALE: service stale for 25.5h (limit 18h)")
@@ -440,45 +448,70 @@ class HealthCheckTests(unittest.TestCase):
         self.assertNotEqual(taiwan, us)
         self.assertEqual(taiwan, "Skynet Monitoring|MARKET_DATA_STALE|taiwan")
 
-    def test_alert_plan_sends_first_occurrence_and_waits_24_hours(self):
-        issue = "Skynet Monitoring SERVICE_STALE: service stale for 25.5h (limit 18h)"
+    def test_alert_plan_sends_once_for_an_unchanged_gap(self):
+        issue = "Skynet Monitoring Taiwan SOURCE_UNAVAILABLE: symbol=^TWII actual=— expected=— reason=HISTORY_SESSION_GAP attempts=0"
         first_now = datetime.datetime(2026, 9, 29, 9, 23, tzinfo=TAIPEI)
         due, state = alert_plan([issue], {"schemaVersion": 1, "active": {}}, first_now)
         self.assertEqual(due, [issue])
-        self.assertEqual(state["active"][incident_key(issue)]["lastAlertAt"], first_now.isoformat())
-
-        repeated = "Skynet Monitoring SERVICE_STALE: service stale for 40.0h (limit 18h)"
-        within_24h = first_now + datetime.timedelta(hours=23, minutes=59)
-        due, next_state = alert_plan([repeated], state, within_24h)
-        self.assertEqual(due, [])
-        self.assertEqual(next_state["active"], state["active"])
-
-        at_24h = first_now + datetime.timedelta(hours=24)
-        due, next_state = alert_plan([repeated], state, at_24h)
-        self.assertEqual(due, [repeated])
-        self.assertEqual(next_state["active"][incident_key(issue)]["lastAlertAt"], at_24h.isoformat())
+        state["active"][incident_key(issue)].update(delivery="SENT", alertRank=1, lastAlertAt=first_now.isoformat())
+        repeated = issue.replace("attempts=0", "attempts=2")
+        for hours in (0, 24, 32, 48):
+            due, next_state = alert_plan([repeated], state, first_now + datetime.timedelta(hours=hours))
+            self.assertEqual(due, [])
+            self.assertEqual(next_state["active"], state["active"])
+        new_symbol = issue.replace("^TWII", "006208")
+        self.assertEqual(alert_plan([issue, new_symbol], state, first_now)[0], [new_symbol])
+        worsened = issue.replace("HISTORY_SESSION_GAP", "SOURCE_CONFLICT")
+        self.assertEqual(alert_plan([worsened], state, first_now)[0], [worsened])
 
     def test_recovery_clears_incident_state(self):
         key = "Skynet Monitoring|SERVICE_AVAILABILITY|service"
         state = {"schemaVersion": 1, "active": {key: {
             "firstSeenAt": self.now.isoformat(), "lastAlertAt": self.now.isoformat(),
         }}}
-        due, recovered = alert_plan([], state, self.now + datetime.timedelta(hours=1))
+        due, recovered = alert_plan([], state, self.now + datetime.timedelta(hours=1),
+                                    recovered={("Skynet Monitoring", "service")})
         self.assertEqual(due, [])
         self.assertEqual(recovered["active"], {})
+        self.assertEqual(len(alert_plan(["Skynet Monitoring SERVICE_STALE: old"], recovered, self.now)[0]), 1)
 
-    def test_same_market_incident_keeps_all_instrument_evidence_in_one_message(self):
+    def test_only_complete_current_open_session_proves_instrument_recovery(self):
+        from health_check import recovery_evidence
+        data = {"status": "fresh", "latestSessionDate": "2026-07-29", "expectedSessionDate": "2026-07-29"}
+        payload = {"schemaVersion": 2, "service": {"status": "ok", "window": "afternoon",
+                   "windowDate": "2026-07-29"}, "calendar": {"status": "verified"},
+                   "markets": {"taiwan": dict(data)}, "instruments": {"^TWII": dict(data)}}
+        key = ("Skynet Monitoring", "taiwan", "^TWII")
+        self.assertIn(key, recovery_evidence("Skynet Monitoring", payload, [], self.now))
+        self.assertNotIn(("Skynet Monitoring", "taiwan", "006208"),
+                         recovery_evidence("Skynet Monitoring", payload, [], self.now))
+        self.assertFalse(recovery_evidence("Skynet Monitoring", payload, ["Skynet Monitoring WAITING_UPDATE:"], self.now))
+        payload["markets"]["taiwan"]["status"] = "market_closed"
+        self.assertFalse(recovery_evidence("Skynet Monitoring", payload, [], self.now))
+
+    def test_production_legacy_marker_migrates_only_verified_members(self):
+        record = {"firstSeenAt": "2026-11-13T01:36:30.617423+08:00",
+                  "lastAlertAt": "2026-12-02T14:55:59.674153+08:00"}
+        state = {"schemaVersion": 1, "active": {
+            f"Skynet Monitoring|SOURCE_UNAVAILABLE|{market}": record for market in ("taiwan", "us")}}
+        existing = ["Skynet Monitoring Taiwan SOURCE_UNAVAILABLE: symbol=^TWII reason=HISTORY_SESSION_GAP",
+                    "Skynet Monitoring Taiwan SOURCE_UNAVAILABLE: symbol=006208 reason=SOURCE_UNAVAILABLE",
+                    "Skynet Monitoring US SOURCE_UNAVAILABLE: symbol=^VIX reason=HISTORY_SESSION_GAP"]
+        new = "Skynet Monitoring Taiwan SOURCE_UNAVAILABLE: symbol=1234 reason=HISTORY_SESSION_GAP"
+        self.assertEqual(alert_plan([*existing, new], state, self.now)[0], [new])
+
+    def test_same_market_keeps_separate_instrument_identities(self):
         issues = [
             "Skynet Monitoring Taiwan MARKET_DATA_STALE: symbol=^TWII actual=2026-10-12 expected=2026-10-13",
             "Skynet Monitoring Taiwan MARKET_DATA_STALE: symbol=006208 actual=2026-10-12 expected=2026-10-13",
         ]
         due, state = alert_plan(issues, {"schemaVersion": 1, "active": {}}, self.now)
-        self.assertEqual(len(due), 1)
+        self.assertEqual(len(due), 2)
         self.assertIn("^TWII", due[0])
-        self.assertIn("006208", due[0])
-        self.assertEqual(len(state["active"]), 1)
+        self.assertIn("006208", due[1])
+        self.assertEqual(len(state["active"]), 2)
 
-    def test_waiting_window_is_not_alerted_and_clears_prior_false_alarm(self):
+    def test_waiting_window_does_not_clear_prior_incident(self):
         waiting = "Skynet Monitoring WAITING_UPDATE: Taiwan update window remains open until 16:00"
         key = "Skynet Monitoring|MARKET_DATA_STALE|taiwan"
         previous = {"schemaVersion": 1, "active": {key: {
@@ -491,33 +524,38 @@ class HealthCheckTests(unittest.TestCase):
             result = __import__("health_check").main(dry_run=False, now=self.now)
         self.assertEqual(result, 0)
         send_alert.assert_not_called()
-        save_state.assert_called_once_with({"schemaVersion": 1, "active": {}})
+        save_state.assert_called_once_with(normalize_incident_state(previous))
 
-    def test_corrupt_incident_state_fails_open(self):
+    def test_corrupt_incident_state_blocks_delivery(self):
         issue = "Growth Dashboard stale for 73.0h (limit 72h)"
-        due, state = alert_plan([issue], {"schemaVersion": 999, "active": {}}, self.now)
-        self.assertEqual(due, [issue])
-        self.assertEqual(normalize_incident_state({"not": "a state"})["active"], {})
+        with self.assertRaises(ValueError):
+            alert_plan([issue], {"schemaVersion": 999, "active": {}}, self.now)
 
     def test_telegram_failure_does_not_advance_last_alert_marker(self):
+        from health_check import AlertDeliveryUnknown, AlertRejected, deliver_intent
         issue = "Growth Dashboard stale for 73.0h (limit 72h)"
         old = self.now - datetime.timedelta(hours=30)
         key = incident_key(issue)
-        prior = {"schemaVersion": 1, "active": {key: {
-            "firstSeenAt": old.isoformat(), "lastAlertAt": old.isoformat(),
+        prior = {"schemaVersion": 2, "active": {key: {
+            "firstSeenAt": old.isoformat(), "lastAlertAt": old.isoformat(), "delivery": "DELIVERY_UNKNOWN",
         }}}
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "state.json")
             save_incident_state(prior, path)
-            with patch("health_check.fetch_status", return_value=[issue]), \
-                 patch("health_check.load_incident_state", return_value=prior), \
-                 patch("health_check.send_alert", side_effect=RuntimeError("telegram unavailable")), \
-                 patch.dict(os.environ, {"HEALTH_WATCHDOG_STATE_FILE": path}, clear=False):
-                with self.assertRaisesRegex(RuntimeError, "telegram unavailable"):
-                    __import__("health_check").main(dry_run=False, now=self.now)
-            with open(path, encoding="utf-8") as file:
-                saved = json.load(file)
-            self.assertEqual(saved["active"][key]["lastAlertAt"], old.isoformat())
+            intent = os.path.join(directory, "intent.json")
+            with open(intent, "w", encoding="utf-8") as file:
+                json.dump({"issues": [issue], "time": self.now.isoformat()}, file)
+            for failure, status in [(AlertDeliveryUnknown, "DELIVERY_UNKNOWN"), (AlertRejected, "REJECTED")]:
+                with patch("health_check.send_alert", side_effect=failure("test")), \
+                     patch.dict(os.environ, {"HEALTH_WATCHDOG_STATE_FILE": path}):
+                    with self.assertRaises(failure):
+                        deliver_intent(intent)
+                with open(path, encoding="utf-8") as file:
+                    saved = json.load(file)
+                self.assertEqual(saved["active"][key]["lastAlertAt"], old.isoformat())
+                self.assertEqual(saved["active"][key]["delivery"], status)
+                self.assertEqual(alert_plan([issue], saved, self.now)[0],
+                                 [issue] if status == "REJECTED" else [])
 
     def test_healthy_run_clears_saved_incident_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -552,6 +590,7 @@ class HealthCheckTests(unittest.TestCase):
 
         responses = [
             Response({"workflow_runs": [{"id": 101}]}),
+            Response({"artifacts": []}),
             Response({"artifacts": [{"name": "health-watchdog-state", "expired": False,
                                       "archive_download_url": "https://example.test/archive"}]}),
             Response(content=archive_buffer.getvalue()),
@@ -560,14 +599,14 @@ class HealthCheckTests(unittest.TestCase):
             state = load_incident_state(environ={
                 "GITHUB_TOKEN": "test-token", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "202",
             })
-        self.assertEqual(state, expected)
+        self.assertEqual(state, normalize_incident_state(expected))
 
-    def test_state_artifact_download_failure_fails_open(self):
+    def test_state_artifact_download_failure_is_observable(self):
         with patch("requests.get", side_effect=OSError("artifact unavailable")):
-            state = load_incident_state(environ={
-                "GITHUB_TOKEN": "test-token", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "202",
-            })
-        self.assertEqual(state, {"schemaVersion": 1, "active": {}})
+            with self.assertRaisesRegex(RuntimeError, "WATCHDOG_STATE_UNAVAILABLE"):
+                load_incident_state(environ={
+                    "GITHUB_TOKEN": "test-token", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "202",
+                })
 
     def test_watchdog_dispatch_backup_queue_and_artifact_contract(self):
         workflow_path = os.path.join(os.path.dirname(__file__), "..", ".github", "workflows", "health-watchdog.yml")
@@ -580,6 +619,8 @@ class HealthCheckTests(unittest.TestCase):
         self.assertIn("queue: max", workflow)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", workflow)
         self.assertIn("always()", workflow)
+        self.assertLess(workflow.index("Persist delivery checkpoint"), workflow.index("python health_check.py --deliver"))
+        self.assertIn("if: steps.checkpoint.outcome == 'success'", workflow)
 
 
 if __name__ == "__main__":
