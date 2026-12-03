@@ -24,9 +24,8 @@ ENDPOINTS = {
 GROWTH_URL = "https://hanjhou2000716.github.io/tgolaf-fin-tracker/"
 DEFAULT_STALE_AFTER_HOURS = 18
 SKYNET_SCHEMA_VERSION = 2
-STATE_SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 2
 STATE_ARTIFACT_NAME = "health-watchdog-state"
-ALERT_REPEAT_HOURS = 24
 GITHUB_API = os.getenv("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 SKYNET_REPOSITORY = "hanjhou2000716/skynet-monitoring"
 SKYNET_PUBLICATION_URL = "https://hanjhou2000716.github.io/skynet-monitoring/publication.json"
@@ -384,6 +383,8 @@ def fetch_status(name, url, now):
         response = requests.get(url, timeout=15, headers={"Cache-Control": "no-cache"})
         response.raise_for_status()
         payload = response.json()
+        if not isinstance(payload, dict):
+            return [f"{name} returned invalid JSON: status is not an object"]
         issues = evaluate_status(name, payload, now)
         if (
             "skynet" in str(name).lower()
@@ -397,7 +398,13 @@ def fetch_status(name, url, now):
                 proof = None
             if proof:
                 issues = _replace_published_snapshot_incidents(issues, proof)
-        return issues
+        recovered = recovery_evidence(name, payload, issues, now)
+        generated = (payload.get("service") or {}).get("generatedAt") if (
+            isinstance(payload.get("service"), dict)
+        ) else None
+        return HealthObservation(issues, {
+            key: parse_generated_at(generated or payload.get("generatedAt")) for key in recovered
+        })
     except requests.RequestException as error:
         return [f"{name} endpoint unavailable: {error}"]
     except ValueError as error:
@@ -559,24 +566,45 @@ def _replace_published_snapshot_incidents(issues, proof):
     return [root, *retained]
 
 
+class AlertRejected(RuntimeError):
+    """Telegram definitively did not accept the message."""
+
+
+class AlertDeliveryUnknown(RuntimeError):
+    """Telegram may have accepted the message; never retry blindly."""
+
+
 def send_alert(issues):
     import requests
 
     token = os.getenv("TELEGRAM_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
-        raise RuntimeError("Telegram credentials are not configured for the health watchdog")
+        raise AlertRejected("Watchdog Telegram credentials are missing")
     message = "⚠️ 資產系統資料健康告警\n\n" + "\n".join(f"• {issue}" for issue in issues)
-    response = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": message,
-            "reply_markup": {"inline_keyboard": [[{"text": GROWTH_BUTTON_TEXT, "web_app": {"url": GROWTH_URL}}]]},
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": message,
+                "reply_markup": {"inline_keyboard": [[{"text": GROWTH_BUTTON_TEXT, "web_app": {"url": GROWTH_URL}}]]},
+            },
+            timeout=15,
+        )
+    except requests.RequestException as error:
+        raise AlertDeliveryUnknown(f"Watchdog Telegram transport failed: {type(error).__name__}") from None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("ok") is False and response.status_code < 500:
+        raise AlertRejected(f"Watchdog Telegram rejected delivery: HTTP {response.status_code}")
+    receipt = body.get("result") if isinstance(body, dict) else None
+    message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+    if (not 200 <= response.status_code < 300 or not isinstance(body, dict) or body.get("ok") is not True
+            or type(message_id) is not int or message_id <= 0):
+        raise AlertDeliveryUnknown(f"Watchdog Telegram receipt unconfirmed: HTTP {response.status_code}")
 
 
 def _taipei_time(value):
@@ -618,31 +646,125 @@ def incident_key(issue):
     # The update-window miss and stale service describe the same service outage.
     if category in ("SERVICE_STALE", "UPDATE_WINDOW_MISSED"):
         category = "SERVICE_AVAILABILITY"
+    symbol = re.search(r"\bsymbol=([A-Za-z0-9^.=\-]+)", detail)
+    if symbol and category in {"SOURCE_UNAVAILABLE", "MARKET_DATA_STALE", "CALENDAR_UNVERIFIED"}:
+        return "|".join((system, "INSTRUMENT_DATA", market, symbol.group(1).upper()))
     return "|".join((system, category, market))
 
 
+class HealthObservation(list):
+    def __init__(self, issues, recovered):
+        super().__init__(issues)
+        self.recovered = recovered
+
+
+def recovery_evidence(name, payload, issues, now):
+    """Absence of a symptom isn't a positive recovery observation."""
+    if not isinstance(payload, dict):
+        return set()
+    if name != "Skynet Monitoring":
+        sources = payload.get("sources")
+        if not issues and payload.get("status") == "ok" and isinstance(sources, dict) and sources:
+            return {(name, "service"), *((name, source.lower()) for source, status in sources.items() if status == "ok")}
+        return set()
+    service = payload.get("service") or {}
+    calendar = payload.get("calendar") or {}
+    markets = payload.get("markets") or {}
+    instruments = payload.get("instruments") or {}
+    if (payload.get("schemaVersion") != SKYNET_SCHEMA_VERSION
+            or not all(isinstance(part, dict) for part in (service, calendar, markets, instruments))
+            or service.get("status") != "ok" or calendar.get("status") != "verified"
+            or service.get("window") not in {"morning", "afternoon"}
+            or service.get("windowDate") != _taipei_time(now).date().isoformat()
+            or any(any(code in issue for code in (
+                WAITING_UPDATE_PREFIX, "TIME_CONTRACT_INVALID", "UPDATE_WINDOW_MISSED",
+                "SERVICE_STALE", "PUBLICATION_NOT_VISIBLE", "CALENDAR_UNVERIFIED",
+            )) for issue in issues)):
+        return set()
+
+    def fresh(record):
+        return (isinstance(record, dict) and record.get("status") == "fresh"
+                and _session_value(record.get("latestSessionDate"))
+                and record.get("latestSessionDate") == record.get("expectedSessionDate"))
+
+    recovered = set()
+    for symbol, instrument in instruments.items():
+        market = "us" if "VIX" in symbol.upper() else "taiwan"
+        market_record = markets.get(market)
+        if (fresh(instrument) and isinstance(market_record, dict)
+                and market_record.get("status") in {"fresh", "stale", "unavailable"}
+                and market_record.get("expectedSessionDate") == instrument.get("expectedSessionDate")):
+            recovered.add((name, market, symbol.upper()))
+    for market, symbols in {"taiwan": ("^TWII", "006208"), "us": ("^VIX",)}.items():
+        if fresh(markets.get(market)) and all((name, market, symbol) in recovered for symbol in symbols):
+            recovered.add((name, market))
+    if not issues and all((name, market) in recovered for market in ("taiwan", "us")):
+        recovered.add((name, "service"))
+    return recovered
+
+
+def _session_value(value):
+    try:
+        return datetime.date.fromisoformat(value).isoformat() if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
 def normalize_incident_state(value):
-    """Validate persisted state; invalid/missing state fails open to an empty map."""
-    if not isinstance(value, dict) or value.get("schemaVersion") != STATE_SCHEMA_VERSION:
-        return {"schemaVersion": STATE_SCHEMA_VERSION, "active": {}}
+    """Migrate valid legacy state; never turn damaged state into a fresh install."""
+    if not isinstance(value, dict) or value.get("schemaVersion") not in (1, STATE_SCHEMA_VERSION):
+        raise ValueError("unsupported incident state schema")
     active = value.get("active")
     if not isinstance(active, dict):
-        return {"schemaVersion": STATE_SCHEMA_VERSION, "active": {}}
+        raise ValueError("incident state has no active map")
     clean = {}
     for key, record in active.items():
         if not isinstance(key, str) or not isinstance(record, dict):
-            continue
-        try:
-            first_seen = parse_generated_at(record.get("firstSeenAt")).isoformat()
-            last_alert = parse_generated_at(record.get("lastAlertAt")).isoformat()
-        except (TypeError, ValueError):
-            continue
-        clean[key] = {"firstSeenAt": first_seen, "lastAlertAt": last_alert}
+            raise ValueError("invalid incident record")
+        first_seen = parse_generated_at(record.get("firstSeenAt")).isoformat()
+        last_alert = record.get("lastAlertAt")
+        delivery = record.get("delivery", "SENT" if value["schemaVersion"] == 1 else None)
+        rank = record.get("alertRank", 1 if last_alert else 0)
+        if (delivery not in {"SENT", "REJECTED", "DELIVERY_UNKNOWN", "PENDING"}
+                or type(rank) is not int or not 0 <= rank <= 3
+                or (delivery == "SENT" and not last_alert)
+                or (record.get("alertActual") is not None and not _session_value(record["alertActual"]))):
+            raise ValueError("invalid incident delivery state")
+        clean[key] = {
+            "firstSeenAt": first_seen,
+            "lastAlertAt": parse_generated_at(last_alert).isoformat() if last_alert else None,
+            "delivery": delivery, "alertRank": rank, "alertActual": record.get("alertActual"),
+        }
+    # V1 did not retain symbols. Only seed the three independently verified
+    # members of the 12/02 production incident (run 46828478157/artifact 15578244738).
+    # Do not use a market-wide wildcard that could hide a newly failing symbol.
+    if value["schemaVersion"] == 1:
+        for market, symbols in {"taiwan": ("^TWII", "006208"), "us": ("^VIX",)}.items():
+            key = f"Skynet Monitoring|SOURCE_UNAVAILABLE|{market}"
+            prior = clean.get(key)
+            if (prior and prior["firstSeenAt"] == "2026-11-13T01:36:30.617423+08:00"
+                    and prior["lastAlertAt"]
+                    and parse_generated_at(prior["lastAlertAt"]) >= parse_generated_at("2026-12-02T14:55:59.674153+08:00")):
+                for symbol in symbols:
+                    clean[f"Skynet Monitoring|INSTRUMENT_DATA|{market}|{symbol}"] = dict(prior)
+                del clean[key]
     return {"schemaVersion": STATE_SCHEMA_VERSION, "active": clean}
 
 
-def alert_plan(issues, state, now, repeat_hours=ALERT_REPEAT_HOURS):
-    """Select first/24-hour reminder messages and drop incidents that recovered."""
+def _impact(issue):
+    reason = re.search(r"\breason=([A-Z0-9_]+)", issue)
+    reason = reason.group(1) if reason else ""
+    dates = re.search(r"\bactual=(\S+) expected=(\S+)", issue)
+    actual, expected = (_session_value(part) for part in dates.groups()) if dates else (None, None)
+    if re.search(r"(?:TWSE|Yahoo)=unavailable:", issue) or reason in {"PRICE_CONFLICT", "SOURCE_CONFLICT"}:
+        return 3, actual
+    if reason == "HISTORY_SESSION_GAP":
+        return 1, actual
+    return (2 if actual and expected and actual < expected else 1), actual
+
+
+def alert_plan(issues, state, now, *, recovered=()):
+    """Plan one delivery per instrument incident, plus evidence-based escalation."""
     now = _taipei_time(now)
     previous = normalize_incident_state(state)["active"]
     grouped = {}
@@ -658,24 +780,27 @@ def alert_plan(issues, state, now, repeat_hours=ALERT_REPEAT_HOURS):
         )
         for key, messages in grouped.items()
     }
-    next_state = {}
+    next_state = dict(previous)
+    for key in previous.keys() - current.keys():
+        parts = key.split("|")
+        scope = (parts[0], *parts[2:])
+        if len(parts) >= 3 and scope in recovered:
+            if isinstance(recovered, dict) and recovered[scope] <= parse_generated_at(previous[key]["firstSeenAt"]):
+                continue
+            next_state.pop(key, None)
     for key, issue in current.items():
         prior = previous.get(key)
-        if prior:
-            try:
-                first_seen = parse_generated_at(prior["firstSeenAt"])
-                last_alert = parse_generated_at(prior["lastAlertAt"])
-                age = (now - last_alert).total_seconds() / 3600
-                should_send = age < 0 or age >= repeat_hours
-            except (KeyError, TypeError, ValueError):
-                first_seen, should_send = now, True
-        else:
-            first_seen, should_send = now, True
-        next_state[key] = {
-            "firstSeenAt": first_seen.isoformat(),
-            # Updated only after Telegram confirms a successful response.
-            "lastAlertAt": prior.get("lastAlertAt") if prior and not should_send else now.isoformat(),
-        }
+        rank, actual = _impact(issue)
+        if not prior:
+            prior = {"firstSeenAt": now.isoformat(), "lastAlertAt": None, "delivery": "PENDING",
+                     "alertRank": 0, "alertActual": None}
+        instrument = "|INSTRUMENT_DATA|" in key
+        regressed = actual and prior["alertActual"] and actual < prior["alertActual"]
+        should_send = (
+            prior["delivery"] in {"PENDING", "REJECTED"}
+            or (instrument and (rank > prior["alertRank"] or regressed))
+        )
+        next_state[key] = prior
         if should_send:
             due[key] = issue
     return list(due.values()), {"schemaVersion": STATE_SCHEMA_VERSION, "active": next_state}
@@ -689,8 +814,12 @@ def _github_headers(token):
     }
 
 
+def _artifact_order(artifact):
+    return artifact.get("created_at", ""), artifact.get("id", 0)
+
+
 def load_incident_state(state_path=None, environ=None):
-    """Load the latest prior run's state artifact. Any read failure notifies immediately."""
+    """Read the newest trustworthy state or fail visibly without sending."""
     environ = os.environ if environ is None else environ
     state_path = state_path or environ.get("HEALTH_WATCHDOG_STATE_FILE")
     token = environ.get("GITHUB_TOKEN")
@@ -709,39 +838,95 @@ def load_incident_state(state_path=None, environ=None):
                 timeout=15,
             )
             response.raise_for_status()
-            runs = response.json().get("workflow_runs", [])
-            for run in runs:
-                if str(run.get("id")) == str(current_run):
-                    continue
+            runs = response.json()["workflow_runs"]
+            if not isinstance(runs, list):
+                raise ValueError("invalid workflow run list")
+            checkpoint = STATE_ARTIFACT_NAME + "-intent"
+            newest = None
+            guard = None
+            for run in [{"id": current_run}, *sorted(runs, key=lambda value: value.get("updated_at", ""), reverse=True)]:
+                is_current = str(run["id"]) == str(current_run)
                 artifacts_response = requests.get(
                     f"{GITHUB_API}/repos/{repository}/actions/runs/{run['id']}/artifacts",
                     headers=headers,
                     timeout=15,
                 )
                 artifacts_response.raise_for_status()
-                artifacts = artifacts_response.json().get("artifacts", [])
-                artifact = next((item for item in artifacts
-                                 if item.get("name") == STATE_ARTIFACT_NAME and not item.get("expired")), None)
+                artifacts = artifacts_response.json()["artifacts"]
+                candidates = [item for item in artifacts if not item.get("expired")
+                              and re.fullmatch(r"health-watchdog-state(?:-intent)?(?:-\d+)?",
+                                               str(item.get("name", "")))]
+                def attempt_order(item):
+                    suffix = re.search(r"-(\d+)$", item["name"])
+                    return (int(suffix.group(1)) if suffix else 0,
+                            not item["name"].startswith(checkpoint), *_artifact_order(item))
+
+                artifact = max(candidates, key=attempt_order, default=None)
                 if not artifact:
+                    if is_current:
+                        continue
+                    jobs = requests.get(
+                        f"{GITHUB_API}/repos/{repository}/actions/runs/{run['id']}/jobs",
+                        headers=headers, timeout=15,
+                    )
+                    jobs.raise_for_status()
+                    steps = [step for job in jobs.json()["jobs"] for step in job.get("steps", [])]
+                    checkpoint_steps = [step for step in steps
+                                        if step.get("name") == "Persist delivery checkpoint before Telegram"]
+                    verified_legacy_dry_run = (
+                        run.get("event") == "workflow_dispatch"
+                        and any(step.get("name") == "Save non-sensitive incident state"
+                                and step.get("conclusion") == "skipped" for step in steps)
+                        and any(step.get("name") == "Check Growth and Skynet freshness"
+                                and step.get("conclusion") == "success" for step in steps)
+                    )
+                    if ((not checkpoint_steps and not verified_legacy_dry_run)
+                            or any(step.get("conclusion") == "success" for step in checkpoint_steps)):
+                        raise ValueError("watchdog state artifact missing")
                     continue
-                archive = requests.get(artifact["archive_download_url"], headers=headers, timeout=30)
-                archive.raise_for_status()
-                with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
-                    member = next((name for name in bundle.namelist()
-                                   if name.rsplit("/", 1)[-1] == "health-watchdog-state.json"), None)
-                    if member is None:
-                        raise ValueError("incident state artifact is missing its JSON file")
-                    return normalize_incident_state(json.loads(bundle.read(member).decode("utf-8")))
-        except Exception as error:  # Fail open: uncertainty must not suppress a warning.
-            print(f"Health watchdog state unavailable; alerting without dedup: {type(error).__name__}")
-            return {"schemaVersion": STATE_SCHEMA_VERSION, "active": {}}
+                if newest is None or _artifact_order(artifact) > _artifact_order(newest):
+                    newest = artifact
+                    suffix = re.search(r"-(\d+)$", artifact["name"])
+                    guard = next((item for item in candidates
+                                  if suffix and item["name"] == f"{checkpoint}-{suffix.group(1)}"
+                                  and item is not artifact), None)
+                if is_current:
+                    continue
+                break
+            if newest:
+                try:
+                    return _read_state_artifact(requests, newest, headers)
+                except Exception as error:
+                    if not guard:
+                        raise
+                    print(f"WATCHDOG_STATE_CHECKPOINT_FALLBACK: {type(error).__name__}")
+                    return _read_state_artifact(requests, guard, headers)
+        except Exception as error:
+            raise RuntimeError(f"WATCHDOG_STATE_UNAVAILABLE: {type(error).__name__}") from None
+        if runs:
+            raise RuntimeError("WATCHDOG_STATE_UNAVAILABLE: no usable prior artifact")
+    elif any((token, repository, current_run)):
+        raise RuntimeError("WATCHDOG_STATE_UNAVAILABLE: incomplete GitHub configuration")
     if state_path and os.path.isfile(state_path):
         try:
             with open(state_path, encoding="utf-8") as file:
                 return normalize_incident_state(json.load(file))
         except (OSError, ValueError):
-            print("Health watchdog state invalid; alerting without dedup")
+            raise RuntimeError("WATCHDOG_STATE_UNAVAILABLE: local state invalid") from None
     return {"schemaVersion": STATE_SCHEMA_VERSION, "active": {}}
+
+
+def _read_state_artifact(requests, artifact, headers):
+    archive = requests.get(artifact["archive_download_url"], headers=headers, timeout=30)
+    archive.raise_for_status()
+    digest = artifact.get("digest")
+    if digest and digest != "sha256:" + hashlib.sha256(archive.content).hexdigest():
+        raise ValueError("incident state artifact digest mismatch")
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
+        members = [name for name in bundle.namelist() if name.rsplit("/", 1)[-1] == "health-watchdog-state.json"]
+        if len(members) != 1:
+            raise ValueError("incident state artifact must contain exactly one state file")
+        return normalize_incident_state(json.loads(bundle.read(members[0]).decode("utf-8")))
 
 
 def save_incident_state(state, state_path=None):
@@ -749,8 +934,33 @@ def save_incident_state(state, state_path=None):
     if not state_path:
         return
     os.makedirs(os.path.dirname(os.path.abspath(state_path)), exist_ok=True)
-    with open(state_path, "w", encoding="utf-8") as file:
+    temporary = state_path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
         json.dump(normalize_incident_state(state), file, ensure_ascii=False, sort_keys=True)
+    os.replace(temporary, state_path)
+
+
+def deliver_intent(path):
+    with open(path, encoding="utf-8") as file:
+        intent = json.load(file)
+    due = intent["issues"]
+    if not due:
+        return
+    with open(os.environ["HEALTH_WATCHDOG_STATE_FILE"], encoding="utf-8") as file:
+        state = normalize_incident_state(json.load(file))
+    keys = [incident_key(issue) for issue in due]
+    if any(state["active"].get(key, {}).get("delivery") != "DELIVERY_UNKNOWN" for key in keys):
+        raise RuntimeError("WATCHDOG_INTENT_MISMATCH")
+    try:
+        send_alert(due)
+    except AlertRejected:
+        for key in keys:
+            state["active"][key]["delivery"] = "REJECTED"
+        save_incident_state(state)
+        raise
+    for key in keys:
+        state["active"][key].update(delivery="SENT", lastAlertAt=intent["time"])
+    save_incident_state(state)
 
 
 def main(dry_run=None, now=None):
@@ -758,38 +968,46 @@ def main(dry_run=None, now=None):
         dry_run = os.getenv("HEALTH_CHECK_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     now = _taipei_time(now or datetime.datetime.now(TAIPEI))
     issues = []
+    recovered = {}
     for name, url in ENDPOINTS.items():
-        issues.extend(fetch_status(name, url, now))
+        observation = fetch_status(name, url, now)
+        issues.extend(observation)
+        recovered.update(getattr(observation, "recovered", {}))
     waiting = [issue for issue in issues if f" {WAITING_UPDATE_PREFIX}" in issue]
     issues = [issue for issue in issues if f" {WAITING_UPDATE_PREFIX}" not in issue]
     if waiting:
         print("Health watchdog: waiting for the current publication window:\n" + "\n".join(waiting))
-    if not issues:
-        if not dry_run:
-            save_incident_state({"schemaVersion": STATE_SCHEMA_VERSION, "active": {}})
-        if not waiting:
-            print("Health watchdog: both systems are current and healthy")
-        return 0
-    print("Health watchdog found issues:\n" + "\n".join(issues))
+    if issues:
+        print("Health watchdog found issues:\n" + "\n".join(issues))
     if dry_run:
         print("Dry run: Telegram notification suppressed")
         return 0
 
     state = load_incident_state()
-    due_issues, next_state = alert_plan(issues, state, now)
-    # Preserve the old state if Telegram fails; a missing/old artifact will retry next run.
-    save_incident_state(state)
+    due_issues, next_state = alert_plan(issues, state, now, recovered=recovered)
+    intent_path = os.getenv("HEALTH_WATCHDOG_INTENT_FILE")
+    if due_issues and not intent_path:
+        raise RuntimeError("WATCHDOG_INTENT_PATH_MISSING")
     if due_issues:
-        print(f"Telegram alert due for {len(due_issues)} new or recurring incident(s)")
-        send_alert(due_issues)
-        _, updated = alert_plan(due_issues, state, now)
-        sent_keys = {incident_key(issue) for issue in due_issues}
-        for key in sent_keys:
-            if key in updated["active"]:
-                next_state["active"][key] = updated["active"][key]
-    else:
-        print("Telegram reminder suppressed; active incidents were already reported within 24 hours")
+        print(f"Telegram alert planned for {len(due_issues)} new or worsened incident(s)")
+        for issue in due_issues:
+            rank, actual = _impact(issue)
+            record = next_state["active"][incident_key(issue)]
+            record.update(
+                delivery="DELIVERY_UNKNOWN", alertRank=max(rank, record["alertRank"]),
+                alertActual=actual or record["alertActual"],
+            )
+    elif issues:
+        print("Telegram suppressed; no new or worsened incident")
+    due_keys = {incident_key(issue) for issue in due_issues}
+    unresolved_delivery = sum(record["delivery"] == "DELIVERY_UNKNOWN" for key, record in next_state["active"].items()
+                              if key not in due_keys)
+    if unresolved_delivery:
+        print(f"WATCHDOG_DELIVERY_UNKNOWN: {unresolved_delivery} prior incident(s) held from automatic resend")
     save_incident_state(next_state)
+    if intent_path:
+        with open(intent_path, "w", encoding="utf-8") as file:
+            json.dump({"time": now.isoformat(), "issues": due_issues}, file)
     # A healthy watchdog execution may correctly observe an unhealthy data
     # source. Keep that incident in Telegram/state; fail the job only when
     # evaluation, notification, or state persistence itself raises.
@@ -797,4 +1015,7 @@ def main(dry_run=None, now=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["--deliver"]:
+        deliver_intent(os.environ["HEALTH_WATCHDOG_INTENT_FILE"])
+    else:
+        sys.exit(main())
