@@ -36,6 +36,18 @@ class WorkflowYamlTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertEqual(text.count("id: pages_artifact"), text.count("uses: actions/upload-pages-artifact@"))
 
+    def test_watchdog_initializes_runner_paths_at_step_time(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/health-watchdog.yml"
+        job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["check-freshness"]
+        self.assertNotIn("runner.", str(job.get("env", {})))
+        setup = job["steps"][0]["run"]
+        self.assertIn("HEALTH_WATCHDOG_STATE_FILE", setup)
+        self.assertIn("HEALTH_WATCHDOG_INTENT_FILE", setup)
+        self.assertIn('"$RUNNER_TEMP" >> "$GITHUB_ENV"', setup)
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/upload-artifact"):
+                self.assertEqual(step["with"]["path"], "${{ runner.temp }}/health-watchdog-state.json")
+
     def test_republication_workflows_bind_source_attempt_and_fallback_reads_recovery_proof(self):
         root = Path(__file__).resolve().parents[1]
         for relative in (

@@ -599,7 +599,7 @@ class HealthCheckTests(unittest.TestCase):
                 return self.payload
 
         responses = [
-            Response({"workflow_runs": [{"id": 101}]}),
+            Response({"workflow_runs": [{"id": 101, "event": "schedule"}]}),
             Response({"artifacts": []}),
             Response({"artifacts": [{"name": "health-watchdog-state", "expired": False,
                                       "archive_download_url": "https://example.test/archive"}]}),

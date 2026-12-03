@@ -841,10 +841,18 @@ def load_incident_state(state_path=None, environ=None):
             runs = response.json()["workflow_runs"]
             if not isinstance(runs, list):
                 raise ValueError("invalid workflow run list")
+            # GitHub records workflow validation failures as push runs even
+            # when this workflow has no push trigger. They cannot have sent
+            # a Watchdog alert and must not hide the last trusted state.
+            prior_runs = [
+                run for run in runs
+                if run.get("event") in {"schedule", "repository_dispatch", "workflow_dispatch"}
+                and str(run["id"]) != str(current_run)
+            ]
             checkpoint = STATE_ARTIFACT_NAME + "-intent"
             newest = None
             guard = None
-            for run in [{"id": current_run}, *sorted(runs, key=lambda value: value.get("updated_at", ""), reverse=True)]:
+            for run in [{"id": current_run}, *sorted(prior_runs, key=lambda value: value.get("updated_at", ""), reverse=True)]:
                 is_current = str(run["id"]) == str(current_run)
                 artifacts_response = requests.get(
                     f"{GITHUB_API}/repos/{repository}/actions/runs/{run['id']}/artifacts",
