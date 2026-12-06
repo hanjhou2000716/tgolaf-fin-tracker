@@ -62,7 +62,7 @@ class WatchdogCheckpointTests(unittest.TestCase):
     def test_missing_checkpoint_from_a_successful_upload_is_not_bootstrap(self):
         env = {"GITHUB_TOKEN": "fake", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "20"}
         steps = [{"name": "Persist delivery checkpoint before Telegram", "conclusion": "success"}]
-        responses = [self.response({"workflow_runs": [{"id": 19}]}),
+        responses = [self.response({"workflow_runs": [{"id": 19, "event": "schedule"}]}),
                      self.response({"artifacts": []}), self.response({"artifacts": []}),
                      self.response({"jobs": [{"steps": steps}]})]
         with patch("requests.get", side_effect=responses):
@@ -80,7 +80,7 @@ class WatchdogCheckpointTests(unittest.TestCase):
                   "created_at": "2026-01-08T00:00:02Z", "archive_download_url": "https://example.test/intent"}
         final = {"name": "health-watchdog-state-1", "id": 9,
                  "created_at": "2026-01-08T00:00:01Z", "archive_download_url": "https://example.test/final"}
-        base = [self.response({"workflow_runs": [{"id": 19}]}), self.response({"artifacts": [intent]}),
+        base = [self.response({"workflow_runs": [{"id": 19, "event": "repository_dispatch"}]}), self.response({"artifacts": [intent]}),
                 self.response({"artifacts": [final]})]
         with patch("requests.get", side_effect=[*base, self.response(content=content.getvalue())]) as get:
             loaded = load_incident_state(environ=env)
@@ -91,7 +91,7 @@ class WatchdogCheckpointTests(unittest.TestCase):
                 load_incident_state(environ=env)
         # Corrupt final evidence can only fall back to intent from the same attempt.
         finished = dict(final, created_at="2026-01-08T00:00:03Z")
-        same_attempt = [self.response({"workflow_runs": [{"id": 19}]}),
+        same_attempt = [self.response({"workflow_runs": [{"id": 19, "event": "schedule"}]}),
                         self.response({"artifacts": [intent, finished]}),
                         self.response({"artifacts": []}),
                         self.response({"jobs": [{"steps": [
@@ -104,6 +104,26 @@ class WatchdogCheckpointTests(unittest.TestCase):
             self.assertEqual(get.call_args.args[0], intent["archive_download_url"])
             self.assertEqual(alert_plan([ISSUE, ISSUE.replace("^VIX", "NEW")], loaded, NOW)[0],
                              [ISSUE.replace("^VIX", "NEW")])
+
+    def test_invalid_push_record_does_not_hide_last_normal_schedule_state(self):
+        env = {"GITHUB_TOKEN": "fake", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "20"}
+        _, state = alert_plan([ISSUE], EMPTY, NOW)
+        state["active"][incident_key(ISSUE)].update(
+            delivery="SENT", alertRank=1, lastAlertAt=NOW.isoformat(),
+        )
+        content = io.BytesIO()
+        with zipfile.ZipFile(content, "w") as archive:
+            archive.writestr("health-watchdog-state.json", json.dumps(state))
+        runs = [{"id": 19, "event": "push", "updated_at": "2026-01-08T00:01:00Z"},
+                {"id": 18, "event": "schedule", "updated_at": "2026-01-08T00:00:00Z"}]
+        artifact = {"name": "health-watchdog-state", "archive_download_url": "https://example.test/state"}
+        with patch("requests.get", side_effect=[
+            self.response({"workflow_runs": runs}), self.response({"artifacts": []}),
+            self.response({"artifacts": [artifact]}), self.response(content=content.getvalue()),
+        ]) as get:
+            loaded = load_incident_state(environ=env)
+            self.assertTrue(get.call_args_list[2].args[0].endswith("/runs/18/artifacts"))
+        self.assertEqual(alert_plan([ISSUE], loaded, NOW + dt.timedelta(hours=25))[0], [])
 
     @staticmethod
     def response(value=None, content=b""):
