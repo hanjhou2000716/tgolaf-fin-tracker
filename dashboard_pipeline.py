@@ -411,10 +411,12 @@ def calculate_current_assets():
     # newly fetched quote and drift the rebuilt cash balance.
     transaction_ledger_rows = load_private_transaction_ledger()
 
-    def _restore_rows_from_ledger(transactions):
+    def _restore_rows_from_ledger(transactions, *, current_form_v3=False):
         if transaction_ledger_rows is None:
             return tuple(transactions), ()
-        return restore_canonical_ledger_transactions(transactions, transaction_ledger_rows)
+        return restore_canonical_ledger_transactions(
+            transactions, transaction_ledger_rows, current_form_v3=current_form_v3,
+        )
 
     for ws_index, ws in enumerate(worksheets, start=1):
         role = source_roles.role_for(ws.title)
@@ -466,9 +468,10 @@ def calculate_current_assets():
                         # blocked below so it can never become a zero result.
                         if recovery_mode and not parsed.accepted and (parsed.rejected or parsed.pending):
                             raise TransactionSchemaError("recovery_candidate_has_no_accepted_rows")
-                        canonical_transactions, ledger_conflicts = _restore_rows_from_ledger(parsed.accepted)
+                        canonical_transactions, ledger_conflicts = _restore_rows_from_ledger(
+                            parsed.accepted, current_form_v3=role == "CURRENT" and schema_version == FORM_V3_SCHEMA,
+                        )
                         preflight_ledger_conflicts.extend(ledger_conflicts)
-                        conflict_ids = {item.get("transaction_id") for item in ledger_conflicts}
                         ledger_rejections = tuple(
                             RejectedTransaction(
                                 item.get("source_row_id") or item.get("transaction_id") or "supabase",
@@ -483,10 +486,10 @@ def calculate_current_assets():
                             canonical_transactions,
                             _settlement_quote_for_transaction,
                         )
-                        accepted_ids = {item.transaction_id for item in priced.accepted}
+                        accepted_source_rows = {item.source_row_id for item in priced.accepted}
                         accepted_rows = tuple(
                             row for item, row in zip(parsed.accepted, parsed.accepted_rows)
-                            if item.transaction_id in accepted_ids and item.transaction_id not in conflict_ids
+                            if item.source_row_id in accepted_source_rows
                         )
                         pending = tuple(parsed.pending) + tuple(priced.pending)
                         if recovery_mode and not priced.accepted and pending:

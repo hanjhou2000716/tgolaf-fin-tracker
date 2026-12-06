@@ -1,6 +1,7 @@
 import unittest
 from datetime import date
 from decimal import Decimal
+from unittest.mock import Mock, patch
 
 from transaction_command import (
     apply_current_transactions,
@@ -12,7 +13,7 @@ from transaction_command import (
 from form_v3 import parse_form_v3_rows
 from ledger import transaction_payload
 from settlement_pricing import enrich_missing_trade_prices
-from supabase_sync import restore_canonical_ledger_transactions
+from supabase_sync import restore_canonical_ledger_transactions, upload_private_transactions
 from transaction_schema import Action, RejectedTransaction, Transaction
 
 
@@ -34,6 +35,86 @@ def tx(row, timestamp, symbol="006208"):
 
 
 class TransactionIngestionRepairTests(unittest.TestCase):
+    def test_form_row_reuse_requires_proof_of_separate_submissions(self):
+        headers = ["Timestamp", "Email Address", "交易主體", "交易標的", "交易動作", "交易單位", "交易數量"]
+        cash = ["2026/11/24 下午 9:40:00", "fixture@example.invalid", "台幣", "", "全數取代", "台幣", "10000"]
+        buy = ["2026/11/24 下午 1:40:00", "fixture@example.invalid", "台股", "006208", "買入", "股", "2"]
+
+        def parse(rows, source="TRANSACTIONS_CURRENT"):
+            result = parse_form_v3_rows(headers, rows, source_sheet=source)
+            self.assertFalse(result.rejected)
+            return result.accepted
+
+        def ledger_row(item):
+            return {"transaction_id": item.transaction_id, "source_row_id": item.source_row_id,
+                    "payload": transaction_payload(item)}
+
+        old_cash, = parse([cash])
+        existing = [ledger_row(old_cash)]
+        parsed = parse([buy, cash])
+        self.assertEqual(parsed[0].transaction_id, old_cash.transaction_id)
+        safe, conflicts = restore_canonical_ledger_transactions(parsed, existing, current_form_v3=True)
+        self.assertFalse(conflicts)
+        new_buy, replayed_cash = safe
+        self.assertNotEqual(new_buy.transaction_id, old_cash.transaction_id)
+        self.assertEqual(replayed_cash.action, Action.SET_BALANCE)
+        self.assertEqual(new_buy.source_row_id, parsed[0].source_row_id)
+        self.assertEqual((new_buy.symbol, new_buy.quantity), ("006208", Decimal("2")))
+
+        priced_buy = Transaction(**{**new_buy.__dict__, "price": Decimal("42"),
+                                    "compatibility_used": "settlement_quote_estimate:test:as_of=2026-11-24"})
+        session = Mock()
+        session.post.return_value.status_code = 201
+        config = {"url": "https://example.invalid", "service_role_key": "test", "user_id": "fixture"}
+        with patch("supabase_sync._required_config", return_value=config):
+            first = upload_private_transactions((priced_buy, replayed_cash), session=session, existing_rows=existing)
+        self.assertEqual((first.uploaded, len(first.conflicts)), (1, 0))
+        written = session.post.call_args.kwargs["json"]
+        self.assertEqual([row["transaction_id"] for row in written], [new_buy.transaction_id])
+        existing.extend(written)
+        replay, conflicts = restore_canonical_ledger_transactions(
+            parse([cash, buy]), existing, current_form_v3=True,
+        )
+        self.assertFalse(conflicts)
+        self.assertEqual(replay[1].transaction_id, new_buy.transaction_id)
+        self.assertEqual(replay[1].price, Decimal("42"))
+        expected_inventory = {"台股": {"006208": 2}, "現金_TWD": {"TWD": 10000}}
+        for batch in ((priced_buy, replayed_cash), replay):
+            inventory = {"台股": {}, "現金_TWD": {"TWD": 12000}}
+            applied, reconciliations = apply_current_transactions(inventory, batch)
+            self.assertEqual(inventory, expected_inventory)
+            self.assertEqual(Decimal(reconciliations[0]["previousBalance"]), Decimal("11916"))
+            self.assertEqual(sum(tx.quantity * tx.price for tx in applied if tx.action == Action.BUY), Decimal("84"))
+        session.reset_mock()
+        with patch("supabase_sync._required_config", return_value=config):
+            second = upload_private_transactions(replay, session=session, existing_rows=existing)
+        self.assertEqual((second.uploaded, len(second.conflicts)), (0, 0))
+        session.post.assert_not_called()
+
+        edited_buy = [*buy[:-1], "3"]
+        _, conflicts = restore_canonical_ledger_transactions(
+            parse([cash, edited_buy]), existing, current_form_v3=True,
+        )
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["reason"], "immutable_ledger_conflict")
+        _, conflicts = restore_canonical_ledger_transactions(
+            parse([["2026/11/24 下午 1:41:00", *buy[1:]], cash]), existing, current_form_v3=True,
+        )
+        self.assertEqual(len(conflicts), 1)
+
+        for unproven in (
+            parse([buy]),
+            parse([buy]) + parse([cash], source="OTHER"),
+            parse([buy, cash, cash]),
+            parse([buy, cash, buy]),
+            parse([[cash[0], *buy[1:]], cash]),
+        ):
+            with self.subTest(rows=len(unproven)):
+                _, conflicts = restore_canonical_ledger_transactions(
+                    unproven, existing[:1], current_form_v3=True,
+                )
+                self.assertTrue(conflicts)
+
     def test_row_8_is_added_once_and_row_9_replays_at_canonical_price(self):
         headers = ["Timestamp", "Email Address", "交易主體", "交易標的", "交易動作", "交易單位", "交易數量"]
         submitted = "2026-10-15T11:50:00+08:00"

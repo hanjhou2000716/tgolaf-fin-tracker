@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 import requests
 from ledger import transaction_payload
@@ -719,7 +720,49 @@ def load_private_transaction_ledger(*, session=None):
     )
 
 
-def restore_canonical_ledger_transactions(transactions, existing_rows):
+def _resolve_current_form_positions(transactions, existing):
+    """Separate proven Form V3 submissions without changing historical ledger IDs."""
+    timestamps = Counter(str(tx.submitted_at).strip() for tx in transactions)
+    ledger_timestamps = {
+        str(event.get("submitted_at") or "").strip() for event in existing.values()
+    }
+    ledger_positions = Counter(event.get("source_row_id") for event in existing.values())
+    current_by_fingerprint = {}
+    for tx in transactions:
+        current_by_fingerprint.setdefault(transaction_fingerprint(transaction_payload(tx)), []).append(tx)
+
+    for tx in transactions:
+        sheet, separator, position = tx.source_row_id.rpartition(":")
+        submitted = str(tx.submitted_at).strip()
+        if (not sheet or not separator or not position.isdecimal() or not submitted
+                or tx.transaction_id != str(uuid5(NAMESPACE_URL, f"form-v3:{tx.source_row_id}"))):
+            yield tx
+            continue
+
+        stable_id = str(uuid5(NAMESPACE_URL, json.dumps(
+            ["growth-form-v3-displaced-submission", sheet, submitted], separators=(",", ":"),
+        )))
+        if stable_id in existing:
+            # Restore must still compare the immutable payload, including when
+            # this submission has since moved or its financial fields changed.
+            yield replace(tx, transaction_id=stable_id)
+            continue
+
+        occupant = existing.get(tx.transaction_id)
+        if (isinstance(occupant, dict) and occupant.get("source_row_id") == tx.source_row_id
+                and ledger_positions[tx.source_row_id] == 1
+                and occupant.get("submitted_at") and submitted not in ledger_timestamps
+                and timestamps[submitted] == 1):
+            matches = current_by_fingerprint.get(transaction_fingerprint(occupant), [])
+            if len(matches) == 1 and matches[0].source_row_id != tx.source_row_id:
+                moved_sheet, _, moved_position = matches[0].source_row_id.rpartition(":")
+                if moved_sheet == sheet and moved_position.isdecimal():
+                    yield replace(tx, transaction_id=stable_id)
+                    continue
+        yield tx
+
+
+def restore_canonical_ledger_transactions(transactions, existing_rows, *, current_form_v3=False):
     """Restore canonical prices before reducer application and quarantine conflicts."""
     rows = list(existing_rows or [])
     existing = {
@@ -736,11 +779,19 @@ def restore_canonical_ledger_transactions(transactions, existing_rows):
             existing_by_fingerprint.setdefault(transaction_fingerprint(prior), (existing_id, prior))
 
     safe, conflicts = [], []
-    for transaction in transactions:
+    current = tuple(transactions)
+    original_ids = {tx.transaction_id for tx in current}
+    if current_form_v3:
+        current = tuple(_resolve_current_form_positions(current, existing))
+    resolved_counts = Counter(tx.transaction_id for tx in current)
+    for transaction in current:
         payload = transaction_payload(transaction)
         payload["source_fingerprint_version"] = _FINGERPRINT_VERSION
         payload["source_fingerprint"] = transaction_fingerprint(payload)
         previous = existing.get(str(transaction.transaction_id))
+        if current_form_v3 and resolved_counts[transaction.transaction_id] > 1:
+            conflicts.append(_conflict_record(payload, previous or {}))
+            continue
         matched = None
         if isinstance(previous, dict):
             if (
@@ -766,7 +817,9 @@ def restore_canonical_ledger_transactions(transactions, existing_rows):
                 matched = fingerprint_match[1]
             else:
                 source_match = existing_by_source.get(str(transaction.source_row_id))
-                if source_match is not None:
+                if source_match is not None and not (
+                    current_form_v3 and transaction.transaction_id not in original_ids
+                ):
                     conflicts.append(_conflict_record(payload, source_match))
                     continue
 
