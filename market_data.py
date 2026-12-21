@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from quotes import get_tw_stock_price
+from quotes import QuoteUnavailableError, get_tw_stock_close_on_date, get_tw_stock_price
 
 
 TAIEX_TWSE_URL = "https://www.twse.com.tw/indicesReport/MI_5MINS_HIST"
@@ -541,6 +541,22 @@ def get_taiex_history(
     }
 
 
+def taiwan_settlement_close_date(now, *, scheduled_window=None, scheduled_date=None):
+    """Use Taipei's completed current session for the Taiwan settlement only."""
+    wall = _taipei_now(now)
+    if scheduled_window in {"tw", "us"}:
+        if scheduled_window == "us":
+            return None
+        if scheduled_date is None or scheduled_date != wall.date() or wall.hour < TAIPEI_CLOSE_HOUR:
+            # The production snapshot writer keys rows by today's Taipei date.
+            # Refuse a delayed cross-date run instead of mixing two sessions.
+            raise QuoteUnavailableError("Taiwan settlement scheduled session does not match current completed session")
+        return scheduled_date
+    if wall.weekday() < 5 and wall.hour >= TAIPEI_CLOSE_HOUR:
+        return wall.date()
+    return None
+
+
 @dataclass(frozen=True)
 class Quote:
     symbol: str
@@ -614,6 +630,29 @@ class MarketDataService:
             source="FinMind/Yahoo/yfinance",
             fetcher=lambda item: get_tw_stock_price(item, finmind_token),
         )
+
+    def get_taiwan_settlement_close(self, symbol, trade_date, finmind_token):
+        """Require a session-specific raw close; never reuse a latest-quote cache."""
+        symbol = str(symbol).strip().upper()
+        day = trade_date.isoformat()
+        key = f"TW_SETTLEMENT:{symbol}:{day}"
+        now = self._now()
+        cached = self._cache.get(key)
+        if cached and self._fresh(cached, now):
+            return cached
+
+        raw = get_tw_stock_close_on_date(symbol, trade_date, finmind_token)
+        price = _parse_taiex_number(raw.get("price"))
+        if price is None or raw.get("date") != day or not raw.get("source") or not raw.get("evidence_hash"):
+            raise QuoteUnavailableError(f"Unverified Taiwan settlement close for {symbol} on {day}")
+        quote = Quote(
+            symbol=symbol, price=price, currency="TWD", source=raw["source"],
+            as_of=day, fetched_at=now.isoformat(), is_stale=False,
+            fallback_used=False, quality="fresh", evidence_hash=raw["evidence_hash"],
+        )
+        self._cache[key] = quote
+        print(f"TW settlement close {symbol}: session={day} source={quote.source}")
+        return quote
 
     def get_fx(self, pair, fetcher, source="provider"):
         """Return the same quality-aware contract used for equity quotes."""
