@@ -67,7 +67,7 @@ from transaction_schema import (
 from transaction_command import apply_current_transactions, apply_reconciliation_events, build_ingestion_contract, build_ingestion_status, build_partial_update_message, inventory_rows_from_transactions
 from settlement_pricing import enrich_missing_trade_prices
 from performance import performance_breakdown
-from market_data import MarketDataService, Quote, get_taiex_history, taiwan_settlement_close_date, write_taiex_history_cache
+from market_data import MarketDataService, Quote, get_taiex_history, taiwan_settlement_close_date, us_settlement_close_date, write_taiex_history_cache
 from quotes import get_tw_stock_close_on_date
 from metrics import summarize_performance
 from attribution import build_pnl_attribution
@@ -1025,6 +1025,11 @@ def main():
         scheduled_date=override_date if scheduled_run else None,
     )
         
+    us_close_date = us_settlement_close_date(
+        tw_now,
+        scheduled_window=SCHEDULED_WINDOW_OVERRIDE if scheduled_run else None,
+        scheduled_date=override_date if scheduled_run else None,
+    )
     inventory, history_sheet, accepted_transactions, ledger_sync_result = calculate_current_assets()
     refresh_control = copy.deepcopy(LAST_REFRESH_CONTROL)
     sync_conflicts = tuple(getattr(ledger_sync_result, "conflicts", ())) + tuple(
@@ -1166,7 +1171,10 @@ def main():
 
     for symbol, shares in inventory["美股"].items():
         if symbol == "History" or shares <= 0: continue
-        us_quote = get_us_stock_quote(symbol)
+        us_quote = (
+            MARKET_DATA.get_us_settlement_close(symbol, us_close_date)
+            if us_close_date is not None else get_us_stock_quote(symbol)
+        )
         market_quotes_fresh = market_quotes_fresh and not us_quote.fallback_used and not us_quote.is_stale and us_quote.quality in {"fresh", "ok"}
         value = validate_quote(symbol, us_quote.price) * shares
         us_stock_value_usd += value
