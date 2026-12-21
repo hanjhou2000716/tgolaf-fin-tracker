@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from quotes import QuoteUnavailableError, get_tw_stock_close_on_date, get_tw_stock_price
+from quotes import QuoteUnavailableError, get_tw_stock_close_on_date, get_tw_stock_price, get_us_stock_close_on_date
 
 
 TAIEX_TWSE_URL = "https://www.twse.com.tw/indicesReport/MI_5MINS_HIST"
@@ -557,6 +557,26 @@ def taiwan_settlement_close_date(now, *, scheduled_window=None, scheduled_date=N
     return None
 
 
+def us_settlement_close_date(now, *, scheduled_window=None, scheduled_date=None):
+    """Translate the Taiwan morning settlement slot to the US Eastern session."""
+    wall = _taipei_now(now)
+    if scheduled_window in {"tw", "us"}:
+        if scheduled_window == "tw":
+            return None
+        if scheduled_date is None or scheduled_date != wall.date() or wall.hour < 5:
+            raise QuoteUnavailableError("US settlement scheduled session does not match the current Taiwan snapshot date")
+        # A delayed backup still belongs to the 05:40 Taiwan slot.
+        wall = wall.replace(hour=5, minute=40, second=0, microsecond=0)
+    elif not 5 <= wall.hour < 7:
+        return None
+    eastern = wall.astimezone(ZoneInfo("America/New_York"))
+    # Holidays/half-days are not shifted back: only the exact-session daily
+    # bar can authorize a normal mark. The Taiwan window opens after core close.
+    if eastern.weekday() >= 5 or eastern.hour < 16:
+        raise QuoteUnavailableError("No completed US weekday session for the Taiwan settlement date")
+    return eastern.date()
+
+
 @dataclass(frozen=True)
 class Quote:
     symbol: str
@@ -653,6 +673,20 @@ class MarketDataService:
         self._cache[key] = quote
         print(f"TW settlement close {symbol}: session={day} source={quote.source}")
         return quote
+
+    def get_us_settlement_close(self, symbol, trade_date):
+        symbol = str(symbol).strip().upper()
+        day = trade_date.isoformat()
+        raw = get_us_stock_close_on_date(symbol, trade_date)
+        price = _parse_taiex_number(raw.get("price"))
+        if price is None or raw.get("date") != day or not raw.get("source") or not raw.get("evidence_hash"):
+            raise QuoteUnavailableError(f"Unverified US settlement close for {symbol} on {day}")
+        print(f"US settlement close {symbol}: session={day} source={raw['source']}")
+        return Quote(
+            symbol=symbol, price=price, currency="USD", source=raw["source"],
+            as_of=day, fetched_at=self._now().isoformat(), is_stale=False,
+            fallback_used=False, quality="fresh", evidence_hash=raw["evidence_hash"],
+        )
 
     def get_fx(self, pair, fetcher, source="provider"):
         """Return the same quality-aware contract used for equity quotes."""
