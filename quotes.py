@@ -198,3 +198,67 @@ def get_tw_stock_close_on_date(symbol, trade_date, finmind_token, http_get=None,
         except Exception as error:
             failures.append(f"yfinance {market_symbol}: {type(error).__name__}")
     raise QuoteUnavailableError(f"Taiwan close unavailable for {symbol} on {day}; " + "; ".join(failures))
+
+
+def get_us_stock_close_on_date(symbol, trade_date, http_get=None, ticker_factory=None):
+    """Fetch an unadjusted US regular-session close for one Eastern date."""
+    from urllib.parse import quote as encode_symbol
+
+    symbol = str(symbol).strip().upper()
+    day = trade_date.isoformat()
+    next_day = trade_date + datetime.timedelta(days=1)
+    ny = ZoneInfo("America/New_York")
+    if http_get is None:
+        import requests
+        http_get = requests.get
+
+    try:
+        response = http_get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{encode_symbol(symbol, safe='')}",
+            params={
+                "period1": int(datetime.datetime.combine(trade_date, datetime.time.min, tzinfo=ny).timestamp()),
+                "period2": int(datetime.datetime.combine(next_day, datetime.time.min, tzinfo=ny).timestamp()),
+                "interval": "1d", "includePrePost": "false",
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=8,
+        )
+        response.raise_for_status()
+        result = response.json()["chart"]["result"][0]
+        closes = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+        for stamp, raw in zip(result.get("timestamp", []), closes):
+            if datetime.datetime.fromtimestamp(stamp, tz=ny).date() != trade_date:
+                continue
+            price = _positive_price(raw)
+            if price is not None:
+                return {
+                    "price": price, "date": day, "source": "Yahoo Chart US regular close",
+                    "evidence_hash": _evidence_hash({"symbol": symbol, "date": day, "stamp": stamp, "close": price}),
+                }
+    except Exception:
+        pass
+
+    try:
+        if ticker_factory is None:
+            import yfinance as yf
+            ticker_factory = yf.Ticker
+        closes = ticker_factory(symbol).history(
+            start=day, end=next_day.isoformat(), auto_adjust=False, prepost=False,
+        )["Close"].dropna()
+        for index, raw in closes.items():
+            if isinstance(index, datetime.datetime) and index.tzinfo is not None:
+                indexed_day = index.astimezone(ny).date()
+            else:
+                indexed_day = index.date() if hasattr(index, "date") else datetime.date.fromisoformat(str(index)[:10])
+            if indexed_day != trade_date:
+                continue
+            price = _positive_price(raw)
+            if price is not None:
+                return {
+                    "price": price, "date": day, "source": "yfinance US regular close",
+                    "evidence_hash": _evidence_hash({"symbol": symbol, "date": day, "close": price}),
+                }
+    except Exception:
+        pass
+
+    raise QuoteUnavailableError(f"US regular close unavailable for {symbol} on {day}")
