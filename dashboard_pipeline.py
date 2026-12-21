@@ -67,7 +67,7 @@ from transaction_schema import (
 from transaction_command import apply_current_transactions, apply_reconciliation_events, build_ingestion_contract, build_ingestion_status, build_partial_update_message, inventory_rows_from_transactions
 from settlement_pricing import enrich_missing_trade_prices
 from performance import performance_breakdown
-from market_data import MarketDataService, Quote, get_taiex_history, write_taiex_history_cache
+from market_data import MarketDataService, Quote, get_taiex_history, taiwan_settlement_close_date, write_taiex_history_cache
 from quotes import get_tw_stock_close_on_date
 from metrics import summarize_performance
 from attribution import build_pnl_attribution
@@ -1016,8 +1016,14 @@ def main():
             override_date = datetime.date.fromisoformat(SCHEDULED_DATE_OVERRIDE)
         except ValueError:
             override_date = None
-    if os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule" and override_date:
+    scheduled_run = os.getenv("GITHUB_EVENT_NAME", "").strip() == "schedule"
+    if scheduled_run and override_date:
         display_date = override_date.strftime("%m/%d")
+    tw_close_date = taiwan_settlement_close_date(
+        tw_now,
+        scheduled_window=SCHEDULED_WINDOW_OVERRIDE if scheduled_run else None,
+        scheduled_date=override_date if scheduled_run else None,
+    )
         
     inventory, history_sheet, accepted_transactions, ledger_sync_result = calculate_current_assets()
     refresh_control = copy.deepcopy(LAST_REFRESH_CONTROL)
@@ -1109,6 +1115,11 @@ def main():
                 }
     etf_nvda_weights = {symbol: get_etf_nvda_weight(symbol, history_records) for symbol in ETF_NVDA_WEIGHT_FALLBACKS}
         
+    def get_tw_valuation_quote(symbol):
+        if tw_close_date is not None:
+            return MARKET_DATA.get_taiwan_settlement_close(symbol, tw_close_date, FINMIND_TOKEN)
+        return MARKET_DATA.get_taiwan(symbol, FINMIND_TOKEN)
+
     fx_quote = get_usd_twd_quote()
     usd_rate = validate_quote("USD/TWD", fx_quote.price)
     market_quotes_fresh = bool(
@@ -1122,7 +1133,7 @@ def main():
 
     for symbol, shares in inventory["台股"].items():
         if symbol == "History" or shares <= 0: continue
-        quote = MARKET_DATA.get_taiwan(symbol, FINMIND_TOKEN)
+        quote = get_tw_valuation_quote(symbol)
         market_quotes_fresh = market_quotes_fresh and not quote.fallback_used and not quote.is_stale and quote.quality in {"fresh", "ok"}
         price = validate_quote(symbol, quote.price)
         value = price * shares
@@ -1134,7 +1145,9 @@ def main():
         elif symbol == '00685L': tsmc_exposure_twd += (value * 0.728); leveraged_etf_value = value
 
     if price_006208 <= 0 and inventory["擔保品"].get("006208", 0) > 0:
-        price_006208 = MARKET_DATA.get_taiwan("006208", FINMIND_TOKEN).price
+        quote = get_tw_valuation_quote("006208")
+        market_quotes_fresh = market_quotes_fresh and not quote.fallback_used and not quote.is_stale and quote.quality in {"fresh", "ok"}
+        price_006208 = validate_quote("006208", quote.price)
 
     pledged_value, pledged_006208_value = 0, 0
     for symbol, shares in inventory["擔保品"].items():
@@ -1143,7 +1156,7 @@ def main():
         if symbol == "006208" and price_006208 > 0:
             price = price_006208
         else:
-            quote = MARKET_DATA.get_taiwan(symbol, FINMIND_TOKEN)
+            quote = get_tw_valuation_quote(symbol)
             market_quotes_fresh = market_quotes_fresh and not quote.fallback_used and not quote.is_stale and quote.quality in {"fresh", "ok"}
             price = validate_quote(symbol, quote.price)
         value = price * shares
