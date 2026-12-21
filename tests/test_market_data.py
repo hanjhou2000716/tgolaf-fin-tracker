@@ -1,4 +1,6 @@
 import unittest
+from unittest.mock import patch
+from quotes import QuoteUnavailableError
 import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -7,6 +9,7 @@ from tempfile import TemporaryDirectory
 from market_data import (
     MarketDataService,
     Quote,
+    taiwan_settlement_close_date,
     build_taiex_history_cache,
     compare_taiex_sources,
     fetch_twse_taiex_history,
@@ -203,3 +206,40 @@ class MarketDataContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TaiwanSettlementCloseTests(unittest.TestCase):
+    def test_window_uses_taipei_session_and_keeps_us_unchanged(self):
+        afternoon = datetime(2026, 12, 21, 6, 45, tzinfo=timezone.utc)
+        morning = datetime(2026, 12, 20, 21, 40, tzinfo=timezone.utc)
+        expected = date(2026, 12, 21)
+        self.assertEqual(taiwan_settlement_close_date(afternoon), expected)
+        self.assertIsNone(taiwan_settlement_close_date(morning))
+        self.assertIsNone(taiwan_settlement_close_date(afternoon, scheduled_window="us"))
+        late = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        self.assertEqual(taiwan_settlement_close_date(late, scheduled_window="tw", scheduled_date=expected), expected)
+        with self.assertRaises(QuoteUnavailableError):
+            taiwan_settlement_close_date(late, scheduled_window="tw", scheduled_date=date(2026, 12, 18))
+
+    def test_old_latest_cache_is_never_reused_for_settlement(self):
+        now = datetime(2026, 12, 21, 6, 45, tzinfo=timezone.utc)
+        market = MarketDataService(now=lambda: now)
+        monday = date(2026, 12, 21)
+        with patch("market_data.get_tw_stock_price", return_value=100):
+            self.assertEqual(market.get_taiwan("006208", "token").price, 100)
+        monday_close = {"price": 105, "date": "2026-12-21", "source": "Yahoo Chart", "evidence_hash": "evidence"}
+        with patch("market_data.get_tw_stock_close_on_date", return_value=monday_close) as provider:
+            quote = market.get_taiwan_settlement_close("006208", monday, "token")
+            self.assertEqual((quote.price, quote.as_of, quote.fetched_at), (105, "2026-12-21", now.isoformat()))
+            self.assertEqual(market.get_taiwan_settlement_close("006208", monday, "token"), quote)
+            provider.assert_called_once_with("006208", monday, "token")
+        tuesday = date(2026, 12, 22)
+        with patch("market_data.get_tw_stock_close_on_date", side_effect=QuoteUnavailableError("stale source")):
+            with self.assertRaisesRegex(QuoteUnavailableError, "stale source"):
+                market.get_taiwan_settlement_close("006208", tuesday, "token")
+
+    def test_negative_case_rejects_last_friday_even_when_fetched_monday(self):
+        market = MarketDataService()
+        friday_close = {"price": 100, "date": "2026-12-18", "source": "FinMind", "evidence_hash": "evidence"}
+        with patch("market_data.get_tw_stock_close_on_date", return_value=friday_close):
+            with self.assertRaisesRegex(QuoteUnavailableError, "Unverified Taiwan settlement close"):
+                market.get_taiwan_settlement_close("006208", date(2026, 12, 21), "token")
