@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 
 from quotes import QuoteUnavailableError, get_tw_stock_close_on_date, get_tw_stock_price, yahoo_market_symbols
 
@@ -17,6 +18,19 @@ class FakeResponse:
 
 
 class QuoteFallbackTests(unittest.TestCase):
+    def test_monday_falls_back_when_finmind_only_has_friday(self):
+        def http_get(url, **kwargs):
+            if "finmindtrade" in url:
+                return FakeResponse({"data": [{"date": "2026-12-18", "close": 100}]})
+            stamps = [int(datetime(2026, 12, d, 5, 30, tzinfo=timezone.utc).timestamp()) for d in (18, 21)]
+            return FakeResponse({"chart": {"result": [{
+                "meta": {"exchangeTimezoneName": "Asia/Taipei"},
+                "timestamp": stamps, "indicators": {"quote": [{"close": [100, 105]}]},
+            }]}})
+        result = get_tw_stock_close_on_date("006208", "2026-12-21", "token", http_get=http_get)
+        self.assertEqual((result["date"], result["price"]), ("2026-12-21", 105))
+        self.assertEqual(result["source"], "Yahoo Chart API 006208.TW")
+
     def test_historical_close_requires_exact_transaction_date(self):
         calls = []
         def http_get(url, **kwargs):
