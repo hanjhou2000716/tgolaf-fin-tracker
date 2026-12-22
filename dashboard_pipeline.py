@@ -1840,7 +1840,7 @@ def main():
     }.get(bh_next_code, "is-unavailable")
     bh_meaning = "資料不足" if bh_code == "UNAVAILABLE" else str(bh_light.get("meaning") or "資料暫不可用")
     bh_action_text = "暫停買進" if bh_code == "UNAVAILABLE" else str(bh_action)
-    bh_next_label = "已達最高機會級別" if bh_code == "RED" else "距下一燈" if bh_code == "UNAVAILABLE" else f"距{bh_next_name if bh_next_name not in {'', '—'} else '下一燈'}"
+    bh_next_label = "目前紅燈，無更高級別" if bh_code == "RED" else "距下一燈" if bh_code == "UNAVAILABLE" else f"距{bh_next_name if bh_next_name not in {'', '—'} else '下一燈'}"
     bh_distance_text = (
         "—"
         if bh_code in {"RED", "UNAVAILABLE"} or bh_next_code == "UNAVAILABLE"
