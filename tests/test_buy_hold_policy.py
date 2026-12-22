@@ -44,6 +44,12 @@ class BuyHoldPolicyTests(unittest.TestCase):
         self.assertAlmostEqual(result["triggerPrice"], 920)
         self.assertAlmostEqual(result["distancePoints"], -30)
 
+    def test_red_maximum_label_does_not_imply_a_buy_signal(self):
+        result = next_light_details("RED", 1000, 780)
+        self.assertEqual(result["name"], "目前紅燈，無更高級別")
+        self.assertIsNone(result["code"])
+        self.assertIsNone(result["triggerPrice"])
+
     def test_jump_tier_creates_cumulative_episode_events_and_base_nav(self):
         closes = [100] * 240 + [95, 83, 85]
         rows = _history(closes)

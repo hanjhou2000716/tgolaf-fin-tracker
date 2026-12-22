@@ -185,7 +185,7 @@ def next_light_details(light: str, highest240: Any, current_close: Any) -> dict[
     high = _finite(highest240)
     close = _finite(current_close)
     if not next_code or high is None or close is None or close <= 0:
-        return {"code": None, "name": "目前已達最高機會級別" if normalized == "RED" else "—", "triggerPrice": None, "distancePct": None, "distancePoints": None}
+        return {"code": None, "name": "目前紅燈，無更高級別" if normalized == "RED" else "—", "triggerPrice": None, "distancePct": None, "distancePoints": None}
     threshold = float(LIGHT_ENTRY_THRESHOLDS[next_code])
     trigger = high * (1.0 + threshold)
     return {
