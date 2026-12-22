@@ -103,6 +103,7 @@ from refresh_recovery import inventory_has_positive_assets, validate_recovery_ca
 from ledger_conflict_diagnostics import ledger_conflict_digest, ledger_conflict_summary_artifact
 from source_roles import SourceRoleConfig
 from form_v3 import FORM_V3_SCHEMA
+from buy_hold_card_context import build_buy_hold_card_context
 from buy_hold_policy import (
     build_buy_hold_policy,
     build_settlement_telegram_message,
@@ -1588,6 +1589,15 @@ def main():
         as_of=tw_now,
         nav_history=history_records,
     )
+    card_context = build_buy_hold_card_context(
+        taiex_history, buy_hold_policy.get("light") or {}, as_of=tw_now, market_data=taiex_market_data
+    )
+    buy_hold_policy["cardContext"] = card_context
+    print(
+        "Buy&Hold card context: "
+        f"status={card_context['status']} session={card_context.get('signalDate', 'unavailable')} "
+        f"reference={card_context.get('referenceStatus', 'unavailable')}"
+    )
     buy_hold_policy["marketData"] = {
         key: taiex_market_data.get(key)
         for key in (
@@ -1601,6 +1611,7 @@ def main():
     if taiex_market_data.get("status") != "READY":
         buy_hold_policy["reason"] = taiex_market_data.get("fallbackReason") or "TAIEX history unavailable"
     write_json(".private-build/buyhold-market-data-summary.json", {
+        "cardContext": buy_hold_policy["cardContext"],
         "status": taiex_market_data.get("status"),
         "marketDataStatus": taiex_market_data.get("marketDataStatus"),
         "signalStatus": taiex_market_data.get("signalStatus"),
